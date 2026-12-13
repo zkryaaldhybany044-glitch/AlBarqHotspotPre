@@ -39,6 +39,9 @@ jobs:
           test -f project/app/build.gradle.kts
           cd project
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          # The Foojay resolver is unnecessary on this runner (Java 17 is installed above).
+          # Removing its settings plugin avoids a plugin-portal resolution failure.
+          sed -i '/org.gradle.toolchains.foojay-resolver-convention/d' settings.gradle.kts
 
       - name: Install Gradle
         uses: gradle/actions/setup-gradle@v4
