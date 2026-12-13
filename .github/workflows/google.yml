@@ -43,6 +43,18 @@ jobs:
           # Removing its settings plugin avoids a plugin-portal resolution failure.
           sed -i '/org.gradle.toolchains.foojay-resolver-convention/d' settings.gradle.kts
 
+      - name: Package Android sources for diagnosis
+        run: |
+          cd project
+          zip -qr ../AlBarq-Android-Source.zip app/src
+      - name: Upload Android source bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlBarq-Android-Source
+          path: AlBarq-Android-Source.zip
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Install Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
