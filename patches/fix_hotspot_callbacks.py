@@ -227,3 +227,223 @@ web_text = web_text.replace(
 web_client.write_text(web_text, encoding="utf-8")
 
 print("Patched MikroTik JSON callbacks and corrected preview entry page to index.html (login.html is a JSON template).")
+
+
+# Refactor SAF access to Android DocumentsContract instead of DocumentFile.listFiles().
+hotspot_files = base / "data/HotspotFiles.kt"
+hotspot_files.parent.mkdir(parents=True, exist_ok=True)
+hotspot_files.write_text(r'''package com.example.data
+
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import com.example.model.HotspotFileInfo
+import java.io.InputStream
+
+/**
+ * SAF index backed by DocumentsContract. It queries child document cursors directly,
+ * preserving the provider's document IDs and relative paths instead of relying on
+ * DocumentFile.listFiles(), which is unreliable with some document providers.
+ */
+class HotspotFiles(private val context: Context) {
+    private var treeUri: Uri? = null
+    private val documents = linkedMapOf<String, Uri>()
+    private val directories = linkedSetOf<String>()
+    private var rootName: String = "مجلد الهوتسبوت"
+
+    fun importTree(uri: Uri): Pair<String, List<HotspotFileInfo>> {
+        val rootId = DocumentsContract.getTreeDocumentId(uri)
+        treeUri = uri
+        documents.clear()
+        directories.clear()
+
+        val rootDocumentUri = DocumentsContract.buildDocumentUriUsingTree(uri, rootId)
+        rootName = queryDisplayName(rootDocumentUri) ?: "مجلد الهوتسبوت"
+        val tree = scanDirectory(uri, rootId, "")
+        return rootName to tree
+    }
+
+    private fun scanDirectory(uri: Uri, parentDocumentId: String, parentPath: String): List<HotspotFileInfo> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, parentDocumentId)
+        val result = mutableListOf<HotspotFileInfo>()
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+
+            while (cursor.moveToNext()) {
+                if (idCol < 0 || nameCol < 0 || mimeCol < 0) continue
+                val documentId = cursor.getString(idCol) ?: continue
+                val name = cursor.getString(nameCol) ?: continue
+                val mime = cursor.getString(mimeCol) ?: ""
+                val path = if (parentPath.isEmpty()) name else "$parentPath/$name"
+                val documentUri = DocumentsContract.buildDocumentUriUsingTree(uri, documentId)
+                val isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                documents[path.lowercase()] = documentUri
+
+                if (isDirectory) {
+                    directories.add(path.lowercase())
+                    result.add(
+                        HotspotFileInfo(
+                            name = name,
+                            path = path,
+                            isDirectory = true,
+                            children = scanDirectory(uri, documentId, path)
+                        )
+                    )
+                } else {
+                    val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
+                    result.add(
+                        HotspotFileInfo(
+                            name = name,
+                            path = path,
+                            isDirectory = false,
+                            size = size,
+                            isHtml = name.endsWith(".html", ignoreCase = true) ||
+                                name.endsWith(".htm", ignoreCase = true)
+                        )
+                    )
+                }
+            }
+        } ?: throw IllegalStateException("تعذر قراءة محتويات المجلد من مزود المستندات")
+
+        return result.sortedWith(compareBy<HotspotFileInfo> { !it.isDirectory }.thenBy { it.name.lowercase() })
+    }
+
+    fun openInputStream(rawPath: String): InputStream? {
+        val clean = normalizePath(rawPath)
+        val uri = documents[clean.lowercase()] ?: return null
+        return runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
+    }
+
+    fun containsFile(rawPath: String): Boolean =
+        documents.containsKey(normalizePath(rawPath).lowercase()) &&
+            !directories.contains(normalizePath(rawPath).lowercase())
+
+    fun rootFolderName(): String = rootName
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return context.contentResolver.query(
+            uri,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }
+
+    private fun normalizePath(path: String): String =
+        Uri.decode(path.substringBefore("?").substringBefore("#"))
+            .replace('\\', '/')
+            .trim()
+            .trimStart('/')
+            .split('/')
+            .filter { it.isNotBlank() && it != "." }
+            .joinToString("/")
+}
+''', encoding="utf-8")
+
+repository = base / "data/HotspotRepository.kt"
+repository.write_text(r'''package com.example.data
+
+import android.content.Context
+import android.net.Uri
+import android.webkit.MimeTypeMap
+import com.example.model.HotspotFileInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.InputStream
+
+/** Read-only access to built-in demo assets and a SAF-imported hotspot folder. */
+class HotspotRepository(private val context: Context) {
+    enum class SourceType { BUILTIN_DEMO, USER_SAF_FOLDER }
+
+    private val hotspotFiles = HotspotFiles(context)
+    private var currentSourceType = SourceType.BUILTIN_DEMO
+    private var currentFolderUri: Uri? = null
+    private var currentFolderName = "النموذج التجريبي لشبكة البرق نت"
+
+    suspend fun loadBuiltinDemo(): List<HotspotFileInfo> = withContext(Dispatchers.IO) {
+        currentSourceType = SourceType.BUILTIN_DEMO
+        currentFolderUri = null
+        currentFolderName = "النموذج التجريبي لشبكة البرق نت (داخلي)"
+        listOf("login.html", "status.html", "logout.html", "error.html", "md5.js", "style.css").map { name ->
+            val size = runCatching {
+                context.assets.open("sample_hotspot/$name").use { it.available().toLong() }
+            }.getOrDefault(0L)
+            HotspotFileInfo(name, name, false, size, name.endsWith(".html"))
+        }
+    }
+
+    suspend fun setFolderUri(uri: Uri): Pair<String, List<HotspotFileInfo>> = withContext(Dispatchers.IO) {
+        val (name, files) = hotspotFiles.importTree(uri)
+        currentSourceType = SourceType.USER_SAF_FOLDER
+        currentFolderUri = uri
+        currentFolderName = name
+        name to files
+    }
+
+    fun getSourceType(): SourceType = currentSourceType
+    fun getFolderName(): String = currentFolderName
+    fun getFolderUri(): Uri? = currentFolderUri
+
+    suspend fun readFileContent(relativePath: String): String? = withContext(Dispatchers.IO) {
+        val stream = openFileInputStream(relativePath) ?: return@withContext null
+        runCatching { stream.bufferedReader(Charsets.UTF_8).use { it.readText() } }.getOrNull()
+    }
+
+    fun openFileInputStream(rawPath: String): InputStream? {
+        val clean = Uri.decode(rawPath.substringBefore("?").substringBefore("#"))
+            .replace('\\', '/').trim().trimStart('/')
+        if (currentSourceType == SourceType.BUILTIN_DEMO) {
+            return runCatching { context.assets.open("sample_hotspot/$clean") }.getOrNull()
+        }
+        return hotspotFiles.openInputStream(clean)
+    }
+
+    fun getMimeType(path: String): String {
+        val ext = path.substringBefore("?").substringBefore("#").substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "html", "htm" -> "text/html"
+            "css" -> "text/css"
+            "js" -> "application/javascript"
+            "json" -> "application/json"
+            "svg" -> "image/svg+xml"
+            "woff" -> "font/woff"
+            "woff2" -> "font/woff2"
+            "ttf" -> "font/ttf"
+            "otf" -> "font/otf"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: "application/octet-stream"
+        }
+    }
+}
+''', encoding="utf-8")
+
+# Expose the requested architectural names while preserving existing call sites.
+engine = base / "engine/TemplateEngine.kt"
+engine.write_text('''package com.example.engine
+
+/** Public architectural name for the MikroTik template processor. */
+typealias TemplateEngine = MikrotikTemplateEngine
+''', encoding="utf-8")
+
+client_alias = base / "webview/PreviewClient.kt"
+client_alias.write_text('''package com.example.webview
+
+/** Public architectural name for the MikroTik WebView request simulator. */
+typealias PreviewClient = HotspotWebClient
+''', encoding="utf-8")
+
+print("Added DocumentsContract-based HotspotFiles and routed HotspotRepository SAF reads through it.")
