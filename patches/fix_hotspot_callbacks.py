@@ -190,4 +190,40 @@ elif "viewModel.syncSessionStateFromWeb(state, err)" not in text:
     raise SystemExit("PreviewScreen session callback block not found")
 preview.write_text(text, encoding="utf-8")
 
-print("Patched MikroTik callback JSON handling, status/login/logout routes, and non-reloading session synchronization.")
+
+# The imported hotspot bundle uses index.html as its visible UI. login.html is
+# a MikroTik JSON template consumed by XMLHttpRequest and must never be previewed as a document.
+vm_text = view_model.read_text(encoding="utf-8")
+vm_text = vm_text.replace('selectedPage: String = "login.html"', 'selectedPage: String = "index.html"')
+vm_text = vm_text.replace('selectedPage = "login.html"', 'selectedPage = "index.html"')
+vm_text = vm_text.replace('''                // Auto select login.html if exists, otherwise first html file
+                val htmlFile = findFirstHtmlFile(files) ?: "login.html"
+''', '''                // Prefer the visible hotspot page. login.html is a router JSON template,
+                // not a page intended to be rendered in the WebView.
+                val htmlFile = findFirstHtmlFile(files) ?: "index.html"
+''')
+vm_text = vm_text.replace('''        val login = list.firstOrNull { it.name.equals("login.html", ignoreCase = true) }
+        if (login != null) return login.path
+''', '''        val index = list.firstOrNull { it.name.equals("index.html", ignoreCase = true) }
+        if (index != null) return index.path
+''')
+view_model.write_text(vm_text, encoding="utf-8")
+
+preview = base / "ui/screens/PreviewScreen.kt"
+preview_text = preview.read_text(encoding="utf-8")
+preview_text = preview_text.replace(
+    'val commonPages = listOf("login.html", "status.html", "logout.html", "error.html")',
+    'val commonPages = listOf("index.html", "status.html", "logout.html", "error.html")'
+)
+preview.write_text(preview_text, encoding="utf-8")
+
+# Serve the actual login UI for the root URL. The /login?var=callBack route above
+# remains intercepted and returns JSON to the page's JavaScript.
+web_text = web_client.read_text(encoding="utf-8")
+web_text = web_text.replace(
+    'path == "/" || path == "/login" || path.endsWith("/login.html") -> "login.html"',
+    'path == "/" || path == "/index.html" || path == "/login" || path.endsWith("/index.html") -> "index.html"'
+)
+web_client.write_text(web_text, encoding="utf-8")
+
+print("Patched MikroTik JSON callbacks and corrected preview entry page to index.html (login.html is a JSON template).")
